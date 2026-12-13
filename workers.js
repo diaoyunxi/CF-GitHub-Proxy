@@ -183,19 +183,6 @@ function canUseFetch(hostname) {
     return FETCH_OK_SUFFIXES.some(suffix => hostname.endsWith(suffix))
 }
 
-/**
- * 移除阻止页面被嵌入的响应头（X-Frame-Options / CSP frame-ancestors 等）
- * @param {Headers} headers
- */
-function stripEmbeddingHeaders(headers) {
-    headers.delete('x-frame-options')
-    headers.delete('content-security-policy')
-    headers.delete('content-security-policy-report-only')
-    headers.delete('cross-origin-opener-policy')
-    headers.delete('cross-origin-embedder-policy')
-    headers.delete('cross-origin-resource-policy')
-}
-
 // =====================================================================
 // ES Module 入口
 // =====================================================================
@@ -206,12 +193,12 @@ export default {
         CORS_ORIGIN = (env && env.CORS_ORIGIN) || CORS_ORIGIN_DEFAULT
         try {
             const response = await fetchHandler(request)
-            // 全局响应头：基础安全头 + 移除嵌入限制头
+            // 全局安全响应头：防止 MIME 嗅探、点击劫持、信息泄露
             const headers = new Headers(response.headers)
             headers.set('X-Content-Type-Options', 'nosniff')
+            headers.set('X-Frame-Options', 'DENY')
             headers.set('Referrer-Policy', 'strict-origin-when-cross-origin')
             headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
-            stripEmbeddingHeaders(headers)
             return new Response(response.body, {
                 status: response.status,
                 statusText: response.statusText,
@@ -265,8 +252,8 @@ async function fetchHandler(req) {
         return socketTest()
     }
 
-    // cfworker 会把路径中的 // 合并成 /，这里还原协议并按拼接方式取目标地址
-    path = urlObj.href.substr(urlObj.origin.length + PREFIX.length).replace(/^(https?):\/+/, '$1://')
+    // cfworker 会把路径中的 // 合并成 /
+    path = urlObj.href.substr(urlObj.origin.length + PREFIX.length).replace(/^https?:\/+/, 'https://')
 
     // 路由匹配
     if (path.search(exp7) === 0) {
@@ -290,9 +277,6 @@ async function fetchHandler(req) {
     } else if (path.search(exp10) === 0) {
         // github.com tree 路径 → 文件夹下载（打包为 ZIP）
         return downloadFolderHandler(req, path)
-    } else if (/^https?:\/\//i.test(path)) {
-        // 通用代理：按拼接方式直接代理任意 http/https 目标
-        return httpHandler(req, path)
     } else {
         // 静态资源
         return fetch(ASSET_URL + path)
@@ -367,12 +351,12 @@ async function fetchViaHybrid(targetUrl, request, maxRedirects = 10) {
     for (let i = 0; i < maxRedirects; i++) {
         let response
 
-        if (needsSocket(currentUrl.hostname)) {
+        if (canUseFetch(currentUrl.hostname)) {
+            // 不受 525 影响的域名 → 使用 fetch()（支持流式传输大文件）
+            response = await fetchViaFetch(currentUrl, currentMethod, request, requestBody)
+        } else {
             // 受 525 影响的域名 → 使用 connect() socket
             response = await fetchViaSocket(currentUrl, currentMethod, request, requestBody)
-        } else {
-            // 其他域名（含 http/https 通用代理目标）→ 使用 fetch()
-            response = await fetchViaFetch(currentUrl, currentMethod, request, requestBody)
         }
 
         // 处理重定向
@@ -533,11 +517,8 @@ function buildSocketResponse(result) {
 function buildRequestHeaders(request, targetUrl, body) {
     const headers = {
         'Host': targetUrl.hostname,
-        // 补全无头浏览器/最小客户端缺失的基础请求头
-        'User-Agent': request.headers.get('user-agent') || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        'Accept': request.headers.get('accept') || 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-        'Accept-Language': request.headers.get('accept-language') || 'en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7',
-        'Accept-Encoding': request.headers.get('accept-encoding') || 'gzip, deflate, br',
+        'User-Agent': request.headers.get('user-agent') || 'git/2.39.0',
+        'Accept': request.headers.get('accept') || '*/*',
         'Connection': 'close',
     }
 
@@ -562,23 +543,19 @@ function buildRequestHeaders(request, targetUrl, body) {
     const range = request.headers.get('range')
     if (range) headers['Range'] = range
 
+    // Accept-Encoding
+    const acceptEncoding = request.headers.get('accept-encoding')
+    if (acceptEncoding) headers['Accept-Encoding'] = acceptEncoding
+
+    // Accept-Language
+    const acceptLang = request.headers.get('accept-language')
+    if (acceptLang) headers['Accept-Language'] = acceptLang
+
     // 缓存协商
     const ifModSince = request.headers.get('if-modified-since')
     if (ifModSince) headers['If-Modified-Since'] = ifModSince
     const ifNoneMatch = request.headers.get('if-none-match')
     if (ifNoneMatch) headers['If-None-Match'] = ifNoneMatch
-
-    // Referer（部分站点校验）
-    const referer = request.headers.get('referer')
-    if (referer) headers['Referer'] = referer
-
-    // Cookie（保留原始 Cookie，便于需要登录态的场景）
-    const cookie = request.headers.get('cookie')
-    if (cookie) headers['Cookie'] = cookie
-
-    // Origin
-    const origin = request.headers.get('origin')
-    if (origin) headers['Origin'] = origin
 
     // POST body 大小
     if (body && body.byteLength > 0) {
