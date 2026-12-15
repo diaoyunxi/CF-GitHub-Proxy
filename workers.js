@@ -183,6 +183,26 @@ function canUseFetch(hostname) {
     return FETCH_OK_SUFFIXES.some(suffix => hostname.endsWith(suffix))
 }
 
+/**
+ * 判断重定向目标是否允许由 Worker 代为请求。
+ *
+ * 跟随重定向是 Release / Archive / raw 下载所必需的（GitHub 会跳到
+ * objects.githubusercontent.com 等 CDN 域名），但 Location 完全由上游响应
+ * 控制：若不校验域名，上游或任何被代理端点返回的内网地址会被
+ * fetchViaSocket() 用 connect() 直连，形成服务端 SSRF。
+ * 白名单外的 3xx 原样返回给客户端，由浏览器自行跳转（OAuth 场景需要）。
+ */
+function isAllowedRedirectTarget(u) {
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false
+    const host = u.hostname.toLowerCase()
+    if (!SOCKET_DOMAINS.has(host) && !FETCH_OK_SUFFIXES.some(suffix => host.endsWith(suffix))) {
+        return false
+    }
+    // 只允许默认端口，避免借重定向对白名单域名的任意端口发起连接。
+    const port = u.port
+    return !port || port === '443' || port === '80'
+}
+
 // =====================================================================
 // ES Module 入口
 // =====================================================================
@@ -362,11 +382,22 @@ async function fetchViaHybrid(targetUrl, request, maxRedirects = 10) {
         // 处理重定向
         const location = response.headers.get('location')
         if (response.status >= 300 && response.status < 400 && location) {
+            let nextUrl
+            try {
+                nextUrl = new URL(location, currentUrl.href)
+            } catch (e) {
+                return makeRes('Invalid redirect location', 502)
+            }
+            // 白名单外的目标不由 Worker 代为请求；直接把 3xx 交回客户端。
+            // 这样既保留 GitHub OAuth 的外部跳转，又阻断服务端 SSRF。
+            if (!isAllowedRedirectTarget(nextUrl)) {
+                return response
+            }
             // 取消旧响应的 body 流，释放 socket 连接
             if (response.body) {
                 try { response.body.cancel() } catch (e) { /* 忽略 */ }
             }
-            currentUrl = new URL(location, currentUrl.href)
+            currentUrl = nextUrl
             currentMethod = 'GET' // 重定向始终降级为 GET
             requestBody = null
             continue
